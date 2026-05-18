@@ -88,6 +88,8 @@ int            g_dailyTradeCount;
 datetime       g_lastDayChecked;
 double         g_dailyPnL;
 
+
+
 //+------------------------------------------------------------------+
 //| Auto-detect if current symbol is Gold/XAUUSD                      |
 //+------------------------------------------------------------------+
@@ -153,37 +155,25 @@ void AdjustGoldEnvironment()
   }
 
 //+------------------------------------------------------------------+
-//| Convert dollar amount to points for SL/TP                          |
-//+------------------------------------------------------------------+
-double DollarsToPoints(double dollars)
-  {
-   if(g_tickSize == 0 || g_tickValue == 0)
-      return dollars / g_point;
-   
-   // dollars / tickValue = number of ticks, then * tickSize / point = points
-   double ticks = dollars / g_tickValue;
-   double priceDistance = ticks * g_tickSize;
-   return priceDistance / g_point;
-  }
-
-//+------------------------------------------------------------------+
 //| Convert dollar amount to price distance                            |
 //+------------------------------------------------------------------+
 double DollarsToPriceDistance(double dollars)
   {
    if(g_tickSize == 0 || g_tickValue == 0)
-      return dollars; // Fallback: assume 1 point = $0.01 for gold
+      return dollars; // Fallback
    
    double ticks = dollars / g_tickValue;
    return ticks * g_tickSize;
   }
+
+
 
 //+------------------------------------------------------------------+
 //| Expert initialization function                                     |
 //+------------------------------------------------------------------+
 int OnInit()
   {
-   // Use chart symbol directly - user should attach EA to gold chart
+   // Use chart symbol directly - user attaches EA to gold chart
    g_symbol = _Symbol;
    g_point  = SymbolInfoDouble(g_symbol, SYMBOL_POINT);
    g_digits = (int)SymbolInfoInteger(g_symbol, SYMBOL_DIGITS);
@@ -195,16 +185,15 @@ int OnInit()
      {
       Print("WARNING: ", g_symbol, " does not appear to be Gold/XAUUSD.");
       Print("EA will still run but Gold-specific optimizations are disabled.");
+      g_activeTimeframe = (ENUM_TIMEFRAMES)Period();
+      g_tickSize  = SymbolInfoDouble(g_symbol, SYMBOL_TRADE_TICK_SIZE);
+      g_tickValue = SymbolInfoDouble(g_symbol, SYMBOL_TRADE_TICK_VALUE);
      }
    else
      {
       Print("GOLD DETECTED: ", g_symbol, " - Activating Gold Scalp Mode");
       AdjustGoldEnvironment();
      }
-   
-   // If not gold, just use chart timeframe
-   if(!g_isGold)
-      g_activeTimeframe = (ENUM_TIMEFRAMES)Period();
    
    // Setup trade object with auto-detected fill policy
    trade.SetExpertMagicNumber(InpMagicNumber);
@@ -223,6 +212,7 @@ int OnInit()
      }
    
    // RSI indicator
+   handleRSI = INVALID_HANDLE;
    if(InpUseRSI)
      {
       handleRSI = iRSI(g_symbol, g_activeTimeframe, InpRSIPeriod, PRICE_CLOSE);
@@ -234,6 +224,7 @@ int OnInit()
      }
    
    // ATR indicator
+   handleATR = INVALID_HANDLE;
    if(InpUseATR)
      {
       handleATR = iATR(g_symbol, g_activeTimeframe, InpATRPeriod);
@@ -245,6 +236,7 @@ int OnInit()
      }
    
    // HTF trend EMA
+   handleHTFEMA = INVALID_HANDLE;
    if(InpUseHTFTrend)
      {
       handleHTFEMA = iMA(g_symbol, InpHTFTimeframe, InpHTFEMAPeriod, 0, MODE_EMA, PRICE_CLOSE);
@@ -270,8 +262,6 @@ int OnInit()
    return(INIT_SUCCEEDED);
   }
 
-
-
 //+------------------------------------------------------------------+
 //| Expert deinitialization function                                    |
 //+------------------------------------------------------------------+
@@ -279,15 +269,17 @@ void OnDeinit(const int reason)
   {
    if(handleFastEMA != INVALID_HANDLE) IndicatorRelease(handleFastEMA);
    if(handleSlowEMA != INVALID_HANDLE) IndicatorRelease(handleSlowEMA);
-   if(InpUseRSI && handleRSI != INVALID_HANDLE) IndicatorRelease(handleRSI);
-   if(InpUseATR && handleATR != INVALID_HANDLE) IndicatorRelease(handleATR);
-   if(InpUseHTFTrend && handleHTFEMA != INVALID_HANDLE) IndicatorRelease(handleHTFEMA);
+   if(handleRSI != INVALID_HANDLE)     IndicatorRelease(handleRSI);
+   if(handleATR != INVALID_HANDLE)     IndicatorRelease(handleATR);
+   if(handleHTFEMA != INVALID_HANDLE)  IndicatorRelease(handleHTFEMA);
    
    Print("Gold Scalp EA removed. Reason: ", reason);
   }
 
+
+
 //+------------------------------------------------------------------+
-//| Check if within trading session (London + NY overlap preferred)    |
+//| Check if within trading session (London + NY)                      |
 //+------------------------------------------------------------------+
 bool IsWithinSession()
   {
@@ -358,8 +350,8 @@ bool IsDailyLimitOK()
   {
    MqlDateTime dt;
    TimeToStruct(TimeCurrent(), dt);
-   datetime today = StringToTime(IntegerToString(dt.year) + "." + 
-                                  IntegerToString(dt.mon) + "." + 
+   datetime today = StringToTime(IntegerToString(dt.year) + "." +
+                                  IntegerToString(dt.mon) + "." +
                                   IntegerToString(dt.day));
    
    // Reset daily counters on new day
@@ -423,31 +415,32 @@ bool IsCooldownOK()
    if(InpSignalCooldownSec <= 0)
       return true;
    
-   if(TimeCurrent() - g_lastSignalTime < InpSignalCooldownSec)
+   if((int)(TimeCurrent() - g_lastSignalTime) < InpSignalCooldownSec)
       return false;
    
    return true;
   }
 
+
+
 //+------------------------------------------------------------------+
-//| Get EMA values from CLOSED bars only (index 1 and 2)              |
-//| This prevents false signals from the forming bar                   |
+//| Get EMA values from CLOSED bars only (prevents false signals)      |
 //+------------------------------------------------------------------+
 bool GetEMAValues(double &fastCurr, double &fastPrev, double &slowCurr, double &slowPrev)
   {
    double fastBuffer[3], slowBuffer[3];
    
-   // Copy 3 values: [0]=2 bars ago, [1]=previous closed bar, [2]=current forming
-   // We use index 1 and 2 for CLOSED bar crossover detection
+   // CopyBuffer(handle, buffer_index, start_pos, count, array)
+   // start_pos=0 means current bar. count=3 gives bars 0,1,2
+   // array[0]=oldest(bar 2), array[1]=bar 1, array[2]=newest(bar 0, forming)
    if(CopyBuffer(handleFastEMA, 0, 0, 3, fastBuffer) != 3)
       return false;
    if(CopyBuffer(handleSlowEMA, 0, 0, 3, slowBuffer) != 3)
       return false;
    
-   // Use CLOSED bars only: index 1 (last closed) and index 0 (2 bars ago)
-   // In CopyBuffer with start=0, count=3: array[0]=oldest, array[2]=newest(forming)
+   // We use CLOSED bars only: array[1] = last closed, array[0] = 2 bars ago
    fastCurr = fastBuffer[1]; // Last fully closed bar
-   fastPrev = fastBuffer[0]; // Two bars ago (closed)
+   fastPrev = fastBuffer[0]; // Two bars ago (also closed)
    slowCurr = slowBuffer[1];
    slowPrev = slowBuffer[0];
    
@@ -459,11 +452,15 @@ bool GetEMAValues(double &fastCurr, double &fastPrev, double &slowCurr, double &
 //+------------------------------------------------------------------+
 double GetRSI()
   {
-   double rsiBuffer[2];
-   if(CopyBuffer(handleRSI, 0, 1, 2, rsiBuffer) != 2)
+   if(handleRSI == INVALID_HANDLE)
+      return 50.0;
+   
+   double rsiBuffer[1];
+   // start_pos=1 means skip the forming bar, get last closed
+   if(CopyBuffer(handleRSI, 0, 1, 1, rsiBuffer) != 1)
       return 50.0; // Neutral on failure
    
-   return rsiBuffer[1]; // Most recent closed bar
+   return rsiBuffer[0];
   }
 
 //+------------------------------------------------------------------+
@@ -471,18 +468,24 @@ double GetRSI()
 //+------------------------------------------------------------------+
 double GetATR()
   {
-   double atrBuffer[2];
-   if(CopyBuffer(handleATR, 0, 1, 2, atrBuffer) != 2)
+   if(handleATR == INVALID_HANDLE)
       return 0;
    
-   return atrBuffer[1];
+   double atrBuffer[1];
+   if(CopyBuffer(handleATR, 0, 1, 1, atrBuffer) != 1)
+      return 0;
+   
+   return atrBuffer[0];
   }
 
 //+------------------------------------------------------------------+
-//| Get ATR average for comparison                                     |
+//| Get ATR average (20-bar) for volatility comparison                 |
 //+------------------------------------------------------------------+
 double GetATRAverage()
   {
+   if(handleATR == INVALID_HANDLE)
+      return 0;
+   
    double atrBuffer[20];
    if(CopyBuffer(handleATR, 0, 1, 20, atrBuffer) != 20)
       return 0;
@@ -510,41 +513,32 @@ bool IsATRAcceptable()
    
    double ratio = currentATR / avgATR;
    
+   // Too quiet - no movement, will get chopped
    if(ratio < InpATRMinMultiple)
-     {
-      // Too quiet - skip
       return false;
-     }
    
+   // Too volatile - news spike, wicks will hit SL
    if(ratio > InpATRMaxMultiple)
-     {
-      // Too volatile (news spike) - skip
       return false;
-     }
    
    return true;
   }
 
 //+------------------------------------------------------------------+
-//| Check Higher Timeframe trend alignment                             |
-//| Returns: +1 bullish trend, -1 bearish trend, 0 = no clear trend   |
+//| Get Higher Timeframe trend direction                                |
+//| Returns: +1 bullish, -1 bearish, 0 = no clear trend (choppy)      |
 //+------------------------------------------------------------------+
 int GetHTFTrend()
   {
-   if(!InpUseHTFTrend)
+   if(!InpUseHTFTrend || handleHTFEMA == INVALID_HANDLE)
       return 0; // No filter = allow both directions
    
    double htfEMA[1];
    if(CopyBuffer(handleHTFEMA, 0, 1, 1, htfEMA) != 1)
       return 0;
    
-   // Get current price relative to HTF EMA
    double bid = SymbolInfoDouble(g_symbol, SYMBOL_BID);
-   double distance = MathAbs(bid - htfEMA[0]);
-   double minDistance = 0.30; // At least $0.30 away from HTF EMA for clear trend
-   
-   if(g_isGold)
-      minDistance = 0.50; // Gold needs bigger buffer
+   double minDistance = g_isGold ? 0.50 : 0.00030; // Gold: $0.50, Forex: 3 pips
    
    if(bid > htfEMA[0] + minDistance)
       return 1;  // Bullish - price above HTF EMA
@@ -556,8 +550,8 @@ int GetHTFTrend()
 
 //+------------------------------------------------------------------+
 //| Check RSI confluence                                               |
-//| For BUY: RSI should NOT be overbought                              |
-//| For SELL: RSI should NOT be oversold                               |
+//| BUY: RSI should NOT be overbought                                  |
+//| SELL: RSI should NOT be oversold                                   |
 //+------------------------------------------------------------------+
 bool IsRSIConfluent(int direction)
   {
@@ -566,22 +560,11 @@ bool IsRSIConfluent(int direction)
    
    double rsi = GetRSI();
    
-   if(direction == 1) // BUY signal
-     {
-      // Don't buy into overbought
-      if(rsi > InpRSIBuyBelow)
-         return false;
-      // Bonus: RSI should be rising (not required but helps)
-      return true;
-     }
+   if(direction == 1 && rsi > InpRSIBuyBelow)
+      return false; // Don't buy into overbought
    
-   if(direction == -1) // SELL signal
-     {
-      // Don't sell into oversold
-      if(rsi < InpRSISellAbove)
-         return false;
-      return true;
-     }
+   if(direction == -1 && rsi < InpRSISellAbove)
+      return false; // Don't sell into oversold
    
    return true;
   }
@@ -589,7 +572,7 @@ bool IsRSIConfluent(int direction)
 
 
 //+------------------------------------------------------------------+
-//| Detect crossover signal from CLOSED bars                           |
+//| Detect EMA crossover signal from CLOSED bars                       |
 //| Returns: +1 = bullish, -1 = bearish, 0 = none                    |
 //+------------------------------------------------------------------+
 int DetectCrossoverSignal()
@@ -621,32 +604,31 @@ int GetTradeSignal()
    if(crossSignal == 0)
       return 0;
    
-   // Step 2: RSI confluence
+   // Step 2: RSI confluence - don't trade into extremes
    if(!IsRSIConfluent(crossSignal))
      {
-      Print("Signal filtered by RSI. Direction=", crossSignal);
+      Print("Signal filtered by RSI. Direction=", crossSignal, " RSI=", GetRSI());
       return 0;
      }
    
-   // Step 3: ATR volatility check
+   // Step 3: ATR volatility - skip dead markets and news spikes
    if(!IsATRAcceptable())
      {
       Print("Signal filtered by ATR volatility.");
       return 0;
      }
    
-   // Step 4: HTF trend alignment
+   // Step 4: HTF trend alignment - trade with the bigger picture
    int htfTrend = GetHTFTrend();
    if(htfTrend != 0) // If we have a clear HTF trend
      {
-      // Only trade in direction of HTF trend
       if(crossSignal != htfTrend)
         {
          Print("Signal filtered by HTF trend. Signal=", crossSignal, " HTF=", htfTrend);
          return 0;
         }
      }
-   // If htfTrend==0 (no clear trend), allow both directions from crossover
+   // If htfTrend==0 (choppy), we still allow the crossover signal
    
    return crossSignal;
   }
@@ -661,15 +643,13 @@ double GetDynamicSL()
       double atr = GetATR();
       if(atr > 0)
         {
-         // SL = 1.5x ATR (gives room for gold's noise)
+         // SL = 1.5x ATR (room for gold's noise on M3/M5)
          double atrSL = atr * 1.5;
-         double dollarSL = DollarsToPriceDistance(InpSLDollars);
-         
-         // Use the larger of ATR-based or fixed SL (protect against tight stops)
-         return MathMax(atrSL, dollarSL * 0.5);
+         double fixedSL = DollarsToPriceDistance(InpSLDollars);
+         // Use whichever is larger (protects against too-tight stops)
+         return MathMax(atrSL, fixedSL * 0.5);
         }
      }
-   
    return DollarsToPriceDistance(InpSLDollars);
   }
 
@@ -683,15 +663,12 @@ double GetDynamicTP()
       double atr = GetATR();
       if(atr > 0)
         {
-         // TP = 2.0x ATR (reward:risk > 1)
+         // TP = 2.0x ATR (R:R > 1.0)
          double atrTP = atr * 2.0;
-         double dollarTP = DollarsToPriceDistance(InpTPDollars);
-         
-         // Use the larger of ATR-based or fixed TP
-         return MathMax(atrTP, dollarTP * 0.5);
+         double fixedTP = DollarsToPriceDistance(InpTPDollars);
+         return MathMax(atrTP, fixedTP * 0.5);
         }
      }
-   
    return DollarsToPriceDistance(InpTPDollars);
   }
 
@@ -701,18 +678,17 @@ double GetDynamicTP()
 bool ExecuteBuy()
   {
    double ask = SymbolInfoDouble(g_symbol, SYMBOL_ASK);
+   double slDist = GetDynamicSL();
+   double tpDist = GetDynamicTP();
    
-   double slDistance = GetDynamicSL();
-   double tpDistance = GetDynamicTP();
+   double sl = NormalizeDouble(ask - slDist, g_digits);
+   double tp = NormalizeDouble(ask + tpDist, g_digits);
    
-   double sl = NormalizeDouble(ask - slDistance, g_digits);
-   double tp = NormalizeDouble(ask + tpDistance, g_digits);
-   
-   string comment = StringFormat("GoldScalp BUY|SL$%.2f|TP$%.2f", slDistance, tpDistance);
+   string comment = StringFormat("GScalp BUY|SL%.2f|TP%.2f", slDist, tpDist);
    
    if(trade.Buy(InpLotSize, g_symbol, ask, sl, tp, comment))
      {
-      Print("BUY @ ", ask, " | SL=", sl, " ($", slDistance, ") | TP=", tp, " ($", tpDistance, ")");
+      Print("BUY @ ", ask, " | SL=", sl, " (dist=", slDist, ") | TP=", tp, " (dist=", tpDist, ")");
       g_lastSignalTime = TimeCurrent();
       g_dailyTradeCount++;
       return true;
@@ -731,18 +707,17 @@ bool ExecuteBuy()
 bool ExecuteSell()
   {
    double bid = SymbolInfoDouble(g_symbol, SYMBOL_BID);
+   double slDist = GetDynamicSL();
+   double tpDist = GetDynamicTP();
    
-   double slDistance = GetDynamicSL();
-   double tpDistance = GetDynamicTP();
+   double sl = NormalizeDouble(bid + slDist, g_digits);
+   double tp = NormalizeDouble(bid - tpDist, g_digits);
    
-   double sl = NormalizeDouble(bid + slDistance, g_digits);
-   double tp = NormalizeDouble(bid - tpDistance, g_digits);
-   
-   string comment = StringFormat("GoldScalp SELL|SL$%.2f|TP$%.2f", slDistance, tpDistance);
+   string comment = StringFormat("GScalp SELL|SL%.2f|TP%.2f", slDist, tpDist);
    
    if(trade.Sell(InpLotSize, g_symbol, bid, sl, tp, comment))
      {
-      Print("SELL @ ", bid, " | SL=", sl, " ($", slDistance, ") | TP=", tp, " ($", tpDistance, ")");
+      Print("SELL @ ", bid, " | SL=", sl, " (dist=", slDist, ") | TP=", tp, " (dist=", tpDist, ")");
       g_lastSignalTime = TimeCurrent();
       g_dailyTradeCount++;
       return true;
@@ -754,6 +729,8 @@ bool ExecuteSell()
       return false;
      }
   }
+
+
 
 //+------------------------------------------------------------------+
 //| Manage open positions: Breakeven + Trailing Stop                   |
@@ -790,7 +767,7 @@ void ManageOpenPositions()
          profit = openPrice - currentPrice;
         }
       
-      // Breakeven logic
+      // --- Breakeven Logic ---
       if(InpUseBreakeven)
         {
          double beActivate = DollarsToPriceDistance(InpBEActivateDollars);
@@ -805,7 +782,7 @@ void ManageOpenPositions()
                if(currentSL < newSL)
                   trade.PositionModify(ticket, newSL, currentTP);
               }
-            else
+            else // SELL
               {
                newSL = NormalizeDouble(openPrice - beLock, g_digits);
                if(currentSL > newSL || currentSL == 0)
@@ -814,7 +791,7 @@ void ManageOpenPositions()
            }
         }
       
-      // Trailing stop logic
+      // --- Trailing Stop Logic ---
       if(InpUseTrailingStop)
         {
          double trailStart = DollarsToPriceDistance(InpTrailStartDollars);
@@ -829,7 +806,7 @@ void ManageOpenPositions()
                if(newSL > currentSL && newSL > openPrice)
                   trade.PositionModify(ticket, newSL, currentTP);
               }
-            else
+            else // SELL
               {
                newSL = NormalizeDouble(currentPrice + trailStep, g_digits);
                if((newSL < currentSL || currentSL == 0) && newSL < openPrice)
@@ -845,7 +822,7 @@ void ManageOpenPositions()
 //+------------------------------------------------------------------+
 void OnTick()
   {
-   // Always manage open positions (breakeven, trailing)
+   // Always manage open positions (breakeven + trailing) on every tick
    ManageOpenPositions();
    
    // --- Entry Logic Filters ---
@@ -854,7 +831,7 @@ void OnTick()
    if(!IsWithinSession())
       return;
    
-   // Max open positions
+   // Max open positions check
    if(CountOpenPositions() >= InpMaxTrades)
       return;
    
@@ -862,20 +839,21 @@ void OnTick()
    if(!IsSpreadOK())
       return;
    
-   // Daily limits
+   // Daily limits (trade count + loss)
    if(!IsDailyLimitOK())
       return;
    
-   // Cooldown between signals
+   // Cooldown between signals (prevent rapid re-fire)
    if(!IsCooldownOK())
       return;
    
-   // --- New Bar Detection (only check signal on new bar) ---
+   // --- New Bar Detection ---
+   // Only check for signal on new bar open (prevents re-firing every tick)
    static datetime lastBarTime = 0;
    datetime currentBarTime = iTime(g_symbol, g_activeTimeframe, 0);
    
    if(currentBarTime == lastBarTime)
-      return; // Same bar - skip (prevents re-firing on every tick)
+      return; // Same bar - no new signal possible
    
    lastBarTime = currentBarTime;
    
